@@ -1,0 +1,121 @@
+name: Publish tested WEB image
+on:
+  pull_request:
+    paths: ['.github/workflows/publish-web.yml', 'web/**', 'scripts/smoke-web.sh']
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact source commit to build
+        type: string
+        required: true
+        default: 00df04f6b36e559052b6b9999b3ca589549b82a5
+      publish:
+        description: Publish tested WEB image to private GHCR; does not deploy Watson
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: web-worker-${{ github.ref }}-${{ inputs.source_sha || github.sha }}
+  cancel-in-progress: false
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Require exact source revision
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Check the WEB build contract
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 -m unittest discover -s web/tests
+          python3 -m unittest discover -s scripts/tests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./web
+          load: true
+          push: false
+          platforms: linux/amd64
+          tags: goto-web:tested
+          labels: |
+            org.opencontainers.image.source=https://github.com/deway-developpement/Goto
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
+          cache-from: type=gha,scope=goto-web
+          cache-to: type=gha,mode=max,scope=goto-web
+      - name: Test the actual image before publishing
+        run: bash scripts/smoke-web.sh goto-web:tested
+      - name: Check package visibility before publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          try:
+              with urllib.request.urlopen('https://ghcr.io/token?service=ghcr.io&scope=repository:deway-developpement/goto-web:pull') as response:
+                  anonymous_token = json.load(response)['token']
+              check = urllib.request.Request('https://ghcr.io/v2/deway-developpement/goto-web/tags/list', headers={'Authorization': 'Bearer '+anonymous_token})
+              with urllib.request.urlopen(check):
+                  raise SystemExit('Refusing to publish to an anonymously readable package')
+          except urllib.error.HTTPError as error:
+              if error.code not in (401, 403, 404):
+                  raise
+          url = 'https://api.github.com/orgs/deway-developpement/packages/container/goto-web'
+          request = urllib.request.Request(url, headers={'Authorization': 'Bearer '+os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+          try:
+              with urllib.request.urlopen(request) as response:
+                  assert json.load(response)['visibility'] == 'private', 'Package must be private'
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+          PY
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish tested image and verify its digest
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/deway-developpement/goto-web:sha-$SOURCE_SHA"
+          tested_id=$(docker image inspect goto-web:tested --format '{{.Id}}')
+          docker tag goto-web:tested "$image"
+          docker push "$image"
+          ref=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
+          [[ "$ref" =~ ^ghcr.io/deway-developpement/goto-web@sha256:[a-f0-9]{64}$ ]]
+          docker pull "$ref"
+          test "$(docker image inspect "$ref" --format '{{.Id}}')" = "$tested_id"
+          test "$(docker image inspect "$ref" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_SHA"
+          export IMAGE_REF="$ref" TESTED_IMAGE_ID="$tested_id"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          request = urllib.request.Request('https://api.github.com/orgs/deway-developpement/packages/container/goto-web', headers={'Authorization': 'Bearer '+os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+          with urllib.request.urlopen(request) as response:
+              assert json.load(response)['visibility'] == 'private'
+          report = {'service':'goto-web', 'reference':os.environ['IMAGE_REF'], 'source_sha':os.environ['SOURCE_SHA'], 'image_id':os.environ['TESTED_IMAGE_ID'], 'architecture':'amd64', 'visibility':'private', 'tested_image_published':True}
+          with open('image-publication.json','w') as stream:
+              json.dump(report, stream, indent=2)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as stream:
+              stream.write('Tested WEB image: `'+os.environ['IMAGE_REF']+'`\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        with:
+          name: web-image-publication
+          path: image-publication.json
+          retention-days: 30
