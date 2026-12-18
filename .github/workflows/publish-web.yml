@@ -61,6 +61,15 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
+          try:
+              with urllib.request.urlopen('https://ghcr.io/token?service=ghcr.io&scope=repository:deway-developpement/goto-web:pull') as response:
+                  anonymous_token = json.load(response)['token']
+              check = urllib.request.Request('https://ghcr.io/v2/deway-developpement/goto-web/tags/list', headers={'Authorization': 'Bearer '+anonymous_token})
+              with urllib.request.urlopen(check):
+                  raise SystemExit('Refusing to publish to an anonymously readable package')
+          except urllib.error.HTTPError as error:
+              if error.code not in (401, 403, 404):
+                  raise
           url = 'https://api.github.com/orgs/deway-developpement/packages/container/goto-web'
           request = urllib.request.Request(url, headers={'Authorization': 'Bearer '+os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
           try:
